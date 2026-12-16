@@ -7,7 +7,7 @@
   <!-- Tailwind CSS -->
   <script src="https://cdn.tailwindcss.com"></script>
   <!-- PeerJS for 4-character Room Code WebRTC P2P Connection -->
-  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js" onerror="this.onerror=null;this.src='https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js';"></script>
   <!-- Google Fonts: Inter & Noto Sans JP & JetBrains Mono -->
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -939,13 +939,12 @@
       conn: null,
       bc: null,
       lastDuelSyncTime: 0,
+      lastFirestoreSyncTime: 0,
 
       generateRoomCode() {
         const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
         let code = '';
-        for (let i = 0; i < 4; i++) {
-          code += chars.charAt(Math.floor(Math.random() * chars.length));
-        }
+        for (let i = 0; i < 4; i++) code += chars.charAt(Math.floor(Math.random() * chars.length));
         return code;
       },
 
@@ -953,9 +952,8 @@
         if (typeof __firebase_config !== 'undefined' && __firebase_config) {
           try {
             const firebaseConfig = JSON.parse(__firebase_config);
-            // Reuse the default Firebase app; initializeApp() throws when a user
-            // creates or joins another room in the same page session.
-            const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+            const defaultApp = getApps().find(existingApp => existingApp.name === '[DEFAULT]');
+            const app = defaultApp || initializeApp(firebaseConfig);
             this.auth = getAuth(app);
             this.db = getFirestore(app);
             if (this.auth.currentUser) {
@@ -970,51 +968,186 @@
             this.transport = 'firestore';
             return 'firestore';
           } catch (e) {
-            console.warn('Firestore signaling unavailable, falling back to PeerJS WebRTC:', e);
+            console.warn('Firestore signaling unavailable; trying PeerJS:', e);
           }
         }
         this.transport = 'peerjs';
         return 'peerjs';
       },
 
+      async getPeerConstructor() {
+        if (typeof window.Peer === 'function') return window.Peer;
+        // unpkg がブロックされた環境向けに jsDelivr から再読み込みする。
+        await new Promise((resolve, reject) => {
+          const script = document.createElement('script');
+          script.src = 'https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js';
+          script.async = true;
+          const timer = setTimeout(() => reject(new Error('PeerJSライブラリの読み込みがタイムアウトしました')), 10000);
+          script.onload = () => { clearTimeout(timer); resolve(); };
+          script.onerror = () => { clearTimeout(timer); reject(new Error('PeerJSライブラリを読み込めません。通信環境を確認してください')); };
+          document.head.appendChild(script);
+        });
+        if (typeof window.Peer !== 'function') throw new Error('PeerJSライブラリが利用できません');
+        return window.Peer;
+      },
+
+      getPeerOptions() {
+        return {
+          host: '0.peerjs.com',
+          port: 443,
+          path: '/',
+          secure: true,
+          debug: 1,
+          config: {
+            iceServers: [
+              { urls: 'stun:stun.l.google.com:19302' },
+              { urls: 'stun:stun.cloudflare.com:3478' }
+            ]
+          }
+        };
+      },
+
+      async startPeerHost(code) {
+        if (this.peer && !this.peer.destroyed && this.peer.id === `aether-duel-room-${code}`) return true;
+        const PeerCtor = await this.getPeerConstructor();
+        return new Promise((resolve, reject) => {
+          let settled = false;
+          let opened = false;
+          const peer = new PeerCtor(`aether-duel-room-${code}`, this.getPeerOptions());
+          this.peer = peer;
+          const timeout = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            try { peer.destroy(); } catch (e) {}
+            reject(new Error('P2Pサーバーへの接続がタイムアウトしました。時間をおいて再試行してください'));
+          }, 15000);
+          peer.on('open', () => {
+            opened = true;
+            if (!settled) {
+              settled = true;
+              clearTimeout(timeout);
+              resolve(true);
+            }
+          });
+          peer.on('connection', (connection) => {
+            this.conn = connection;
+            this.setupPeerConnection(connection);
+          });
+          peer.on('error', (err) => {
+            console.warn('PeerJS host error:', err);
+            if (!opened && !settled) {
+              settled = true;
+              clearTimeout(timeout);
+              const detail = err?.type === 'unavailable-id'
+                ? 'この部屋コードは既に使用中です。部屋を作り直してください'
+                : `P2Pルームを作成できませんでした: ${err?.type || err?.message || '通信エラー'}`;
+              reject(new Error(detail));
+            }
+          });
+          peer.on('disconnected', () => {
+            // PeerServer との制御接続が一時切断した場合に再接続を試みる。
+            if (!peer.destroyed) {
+              try { peer.reconnect(); } catch (e) { console.warn('PeerJS reconnect failed:', e); }
+            }
+          });
+        });
+      },
+
+      async connectPeerGuest(code) {
+        const PeerCtor = await this.getPeerConstructor();
+        return new Promise((resolve, reject) => {
+          let settled = false;
+          let connectionAttempts = 0;
+          let retryTimer = null;
+          let connection = null;
+          const timeout = setTimeout(() => {
+            finish(new Error('部屋への接続がタイムアウトしました。4文字のコードと通信環境を確認してください'));
+            try { this.peer?.destroy(); } catch (e) {}
+          }, 20000);
+          const finish = (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeout);
+            if (retryTimer) clearTimeout(retryTimer);
+            if (err) reject(err);
+            else resolve(true);
+          };
+          const retryOrFail = (err) => {
+            if (settled) return;
+            if (err?.type === 'peer-unavailable' && connectionAttempts < 4) {
+              if (retryTimer) return;
+              const wait = 500 + connectionAttempts * 650;
+              retryTimer = setTimeout(() => {
+                retryTimer = null;
+                connectTarget();
+              }, wait);
+              return;
+            }
+            finish(new Error(`相手との通信を確立できませんでした: ${err?.type || err?.message || '接続エラー'}`));
+          };
+          const peer = new PeerCtor(undefined, this.getPeerOptions());
+          this.peer = peer;
+          const connectTarget = () => {
+            if (settled || !peer.open) return;
+            connectionAttempts++;
+            const attempt = connectionAttempts;
+            connection = peer.connect(`aether-duel-room-${code}`, { reliable: true, serialization: 'json' });
+            this.conn = connection;
+            this.setupPeerConnection(connection, () => {
+              if (attempt === connectionAttempts) finish();
+            });
+            connection.on('error', (err) => {
+              if (attempt === connectionAttempts) retryOrFail(err);
+            });
+          };
+          peer.on('open', connectTarget);
+          peer.on('error', retryOrFail);
+          peer.on('disconnected', () => {
+            if (!peer.destroyed) {
+              try { peer.reconnect(); } catch (e) { console.warn('PeerJS guest reconnect failed:', e); }
+            }
+          });
+        });
+      },
       async createRoom(code, hostName) {
         const mode = await this.initTransport();
         this.setupBroadcastChannel(code);
         if (mode === 'firestore' && this.user) {
-          const roomRef = doc(this.db, 'artifacts', this.appId, 'public', 'data', 'p2p_rooms', code);
-          const initialPayload = {
-            code,
-            status: 'lobby',
-            totalStages: AppState.totalStages,
-            boTarget: AppState.boTarget,
-            updatedAt: Date.now(),
-            p1: JSON.stringify(AppState.players.p1),
-            p2: JSON.stringify({ name: '待機中...', weaponId: 'hero_bow', ready: false, stage: 1, finishedPvE: false, upgrades: [], connected: false }),
-            duelSnapshot: ''
-          };
-          await setDoc(roomRef, initialPayload);
-          this.listenFirestoreRoom(code);
-        } else {
-          await new Promise((resolve, reject) => {
-            const peerId = `aether-duel-room-${code}`;
-            this.peer = new Peer(peerId);
-            let opened = false;
-            this.peer.on('open', () => {
-              opened = true;
-              resolve();
-            });
-            this.peer.on('error', (err) => {
-              if (!opened) {
-                reject(new Error(`P2Pルームを作成できませんでした: ${err?.type || err?.message || 'PeerJS接続エラー'}`));
-              } else {
-                console.warn('PeerJS connection error:', err);
-              }
-            });
-            this.peer.on('connection', (connection) => {
-              this.conn = connection;
-              this.setupPeerConnection();
-            });
-          });
+          try {
+            const roomRef = doc(this.db, 'artifacts', this.appId, 'public', 'data', 'p2p_rooms', code);
+            const initialPayload = {
+              code,
+              status: 'lobby',
+              totalStages: AppState.totalStages,
+              boTarget: AppState.boTarget,
+              updatedAt: Date.now(),
+              p1: JSON.stringify(AppState.players.p1),
+              p2: JSON.stringify({ name: '待機中...', weaponId: 'hero_bow', ready: false, stage: 1, finishedPvE: false, upgrades: [], connected: false }),
+              duelSnapshot: ''
+            };
+            await setDoc(roomRef, initialPayload);
+            this.listenFirestoreRoom(code);
+            // Firebase設定のない相手からも参加できるようPeerJS待受を並行起動。
+            this.startPeerHost(code).catch((e) => console.warn('PeerJS secondary transport unavailable; Firestore remains active:', e));
+            return;
+          } catch (e) {
+            console.warn('Firestore room creation failed; falling back to PeerJS:', e);
+            this.transport = 'peerjs';
+          }
+        }
+        try {
+          await this.startPeerHost(code);
+        } catch (e) {
+          // PeerJSの部屋IDが古いセッションに残っている場合は、別コードで再試行。
+          if (!String(e?.message || '').includes('既に使用中')) throw e;
+          const replacementCode = this.generateRoomCode();
+          AppState.roomCode = replacementCode;
+          this.setupBroadcastChannel(replacementCode);
+          const codeLabel = document.getElementById('prep-room-code');
+          if (codeLabel) codeLabel.textContent = replacementCode;
+          updateConnBadge('waiting', `待機中 (${replacementCode})`);
+          await this.startPeerHost(replacementCode);
+          showToast(`既存の部屋IDと重複したため、新しい部屋コード [${replacementCode}] を発行しました`, 'warn');
         }
       },
 
@@ -1023,98 +1156,67 @@
         this.setupBroadcastChannel(code);
         if (mode === 'firestore' && this.user) {
           const roomRef = doc(this.db, 'artifacts', this.appId, 'public', 'data', 'p2p_rooms', code);
-          const snap = await getDoc(roomRef);
-          if (!snap.exists()) {
-            throw new Error('指定された4文字の部屋コードが見つかりません');
+          let snap = null;
+          let readError = null;
+          // ホストが部屋情報を書き込む直前に参加した場合の短い競合を吸収。
+          for (let attempt = 0; attempt < 4; attempt++) {
+            try {
+              snap = await getDoc(roomRef);
+              if (snap.exists()) break;
+            } catch (e) {
+              readError = e;
+              break;
+            }
+            await new Promise(resolve => setTimeout(resolve, 350));
           }
-          const data = snap.data();
-          AppState.totalStages = data.totalStages || 5;
-          AppState.boTarget = data.boTarget || 3;
-          AppState.players.p1 = JSON.parse(data.p1);
-          AppState.players.p2 = {
-            name: guestName,
-            weaponId: 'hero_bow',
-            ready: false,
-            stage: 1,
-            finishedPvE: false,
-            upgrades: [],
-            connected: true
-          };
-          await updateDoc(roomRef, {
-            p2: JSON.stringify(AppState.players.p2),
-            updatedAt: Date.now()
-          });
-          this.listenFirestoreRoom(code);
-        } else {
-          // Connect via BroadcastChannel (same browser) AND PeerJS WebRTC (cross-device)
-          this.sendPeerMessage({
-            type: 'JOIN_HELLO',
-            player: AppState.players.p2
-          });
-
-          await new Promise((resolve, reject) => {
-            let settled = false;
-            // If BroadcastChannel already received host state within 350ms, resolve immediately
-            const bcCheck = setTimeout(() => {
-              if (!settled && AppState.players.p1.connected && AppState.players.p1.name !== 'プレイヤー1') {
-                settled = true;
-                resolve();
-              }
-            }, 350);
-
-            this.peer = new Peer();
-            const timeout = setTimeout(() => {
-              if (!settled) {
-                settled = true;
-                clearTimeout(bcCheck);
-                reject(new Error('部屋への接続がタイムアウトしました（部屋コードを確認してください）'));
-              }
-            }, 7000);
-
-            this.peer.on('open', () => {
-              this.conn = this.peer.connect(`aether-duel-room-${code}`, { reliable: true });
-              this.conn.on('open', () => {
-                if (settled) return;
-                settled = true;
-                clearTimeout(timeout);
-                clearTimeout(bcCheck);
-                this.setupPeerConnection();
-                this.sendPeerMessage({
-                  type: 'JOIN_HELLO',
-                  player: AppState.players.p2
-                });
-                resolve();
-              });
-              this.conn.on('error', (e) => {
-                if (!settled) {
-                  settled = true;
-                  clearTimeout(timeout);
-                  clearTimeout(bcCheck);
-                  reject(e);
-                }
-              });
-            });
-            this.peer.on('error', (err) => {
-              if (!settled) {
-                settled = true;
-                clearTimeout(timeout);
-                clearTimeout(bcCheck);
-                reject(err);
-              }
-            });
-          });
+          if (snap?.exists()) {
+            try {
+              const data = snap.data();
+              AppState.totalStages = Number(data.totalStages) || 5;
+              AppState.boTarget = Number(data.boTarget) || 3;
+              try { AppState.players.p1 = typeof data.p1 === 'string' ? JSON.parse(data.p1) : data.p1; }
+              catch (e) { throw new Error('部屋情報が壊れています。ホストに部屋を作り直してもらってください'); }
+              AppState.players.p2 = {
+                name: guestName,
+                weaponId: 'hero_bow',
+                ready: false,
+                stage: 1,
+                finishedPvE: false,
+                upgrades: [],
+                connected: true
+              };
+              await updateDoc(roomRef, { p2: JSON.stringify(AppState.players.p2), updatedAt: Date.now() });
+              this.listenFirestoreRoom(code);
+              // Firestore接続に加えてP2Pも確立し、低遅延の同期経路を確保。
+              this.connectPeerGuest(code).catch((e) => console.warn('PeerJS secondary transport unavailable; Firestore remains active:', e));
+              return;
+            } catch (e) {
+              console.warn('Firestore room join failed; trying PeerJS fallback:', e);
+              if (e?.message?.includes('部屋情報が壊れています')) throw e;
+            }
+          }
+          if (readError) console.warn('Firestore room lookup failed; trying PeerJS fallback:', readError);
         }
+
+        // Firebaseが無効・利用不可、または相手がPeerJSのみの場合も接続を試みる。
+        this.transport = 'peerjs';
+        await this.connectPeerGuest(code);
       },
 
       setupBroadcastChannel(code) {
         if (this.bc) {
           try { this.bc.close(); } catch (e) {}
+          this.bc = null;
         }
         if (typeof BroadcastChannel === 'undefined') return;
-        this.bc = new BroadcastChannel(`aether-duel-${code}`);
-        this.bc.onmessage = (ev) => {
-          this.handleIncomingMessage(ev.data);
-        };
+        try {
+          this.bc = new BroadcastChannel(`aether-duel-${code}`);
+          this.bc.onmessage = (ev) => this.handleIncomingMessage(ev.data);
+          this.bc.onmessageerror = (e) => console.warn('BroadcastChannel message error:', e);
+        } catch (e) {
+          console.warn('BroadcastChannel unavailable:', e);
+          this.bc = null;
+        }
       },
 
       handleIncomingMessage(msg) {
@@ -1128,8 +1230,8 @@
         } else if (msg.type === 'PLAYER_SYNC') {
           if (msg.role === 'p1' && AppState.myRole === 'p2') {
             AppState.players.p1 = msg.player;
-            AppState.totalStages = msg.totalStages;
-            AppState.boTarget = msg.boTarget;
+            if (Number.isFinite(msg.totalStages)) AppState.totalStages = msg.totalStages;
+            if (Number.isFinite(msg.boTarget)) AppState.boTarget = msg.boTarget;
             updateConnBadge('connected', `P2P接続中 (${AppState.roomCode})`);
           } else if (msg.role === 'p2' && AppState.myRole === 'p1') {
             AppState.players.p2 = msg.player;
@@ -1137,9 +1239,7 @@
           }
           onRoomStateUpdated();
         } else if (msg.type === 'DUEL_SNAPSHOT' && AppState.myRole === 'p2') {
-          if (GameEngine.isFinalDuel) {
-            GameEngine.applyRemoteDuelSnapshot(msg.snapshot);
-          }
+          if (GameEngine.isFinalDuel) GameEngine.applyRemoteDuelSnapshot(msg.snapshot);
         }
       },
 
@@ -1150,51 +1250,66 @@
           if (!snap.exists()) return;
           const data = snap.data();
           if (AppState.myRole === 'p2') {
-            AppState.totalStages = data.totalStages || 5;
-            AppState.boTarget = data.boTarget || 3;
-            if (data.p1) AppState.players.p1 = JSON.parse(data.p1);
-          } else if (AppState.myRole === 'p1') {
-            if (data.p2) {
-              const incomingP2 = JSON.parse(data.p2);
+            AppState.totalStages = Number(data.totalStages) || 5;
+            AppState.boTarget = Number(data.boTarget) || 3;
+            if (data.p1) {
+              try { AppState.players.p1 = typeof data.p1 === 'string' ? JSON.parse(data.p1) : data.p1; }
+              catch (e) { console.warn('Invalid host player payload:', e); }
+            }
+          } else if (AppState.myRole === 'p1' && data.p2) {
+            try {
+              const incomingP2 = typeof data.p2 === 'string' ? JSON.parse(data.p2) : data.p2;
               if (incomingP2.connected && !AppState.players.p2.connected) {
                 showToast(`${incomingP2.name} が部屋に参加しました！`, 'success');
               }
               AppState.players.p2 = incomingP2;
-            }
+            } catch (e) { console.warn('Invalid guest player payload:', e); }
           }
-
-          if (AppState.players.p2.connected) {
-            updateConnBadge('connected', `P2P同期中 (${code})`);
-          }
-
+          if (AppState.players.p2.connected) updateConnBadge('connected', `P2P同期中 (${code})`);
           if (data.duelSnapshot && AppState.myRole === 'p2' && GameEngine.isFinalDuel) {
-            try {
-              const parsed = JSON.parse(data.duelSnapshot);
-              GameEngine.applyRemoteDuelSnapshot(parsed);
-            } catch (e) {}
+            try { GameEngine.applyRemoteDuelSnapshot(JSON.parse(data.duelSnapshot)); }
+            catch (e) { console.warn('Invalid duel snapshot:', e); }
           }
-
           onRoomStateUpdated();
         }, (err) => {
           console.error('Room snapshot error:', err);
+          updateConnBadge('offline', '同期エラー（再接続を確認）');
         });
       },
 
-      setupPeerConnection() {
-        if (!this.conn) return;
-        updateConnBadge('connected', `P2P直接接続 (${AppState.roomCode})`);
-        this.conn.on('data', (msg) => {
-          this.handleIncomingMessage(msg);
+      setupPeerConnection(connection = this.conn, onOpen = null) {
+        if (!connection) return;
+        this.conn = connection;
+        let announced = false;
+        const announceOpen = () => {
+          if (announced || this.conn !== connection) return;
+          announced = true;
+          updateConnBadge('connected', `P2P直接接続 (${AppState.roomCode})`);
+          if (AppState.myRole === 'p1') {
+            this.sendPeerMessage({
+              type: 'PLAYER_SYNC', role: 'p1', player: AppState.players.p1,
+              totalStages: AppState.totalStages, boTarget: AppState.boTarget
+            });
+          } else {
+            this.sendPeerMessage({ type: 'JOIN_HELLO', player: AppState.players.p2 });
+          }
+          if (typeof onOpen === 'function') onOpen();
+        };
+        connection.on('open', announceOpen);
+        connection.on('data', (msg) => this.handleIncomingMessage(msg));
+        connection.on('close', () => {
+          if (this.conn === connection) {
+            updateConnBadge('offline', '相手が切断しました');
+            showToast('対戦相手との接続が切れました', 'warn');
+          }
         });
-        this.conn.on('close', () => {
-          updateConnBadge('offline', '相手が切断しました');
-          showToast('対戦相手との接続が切れました', 'warn');
-        });
+        connection.on('error', (e) => console.warn('PeerJS data connection error:', e));
+        if (connection.open) announceOpen();
       },
 
       sendPeerMessage(payload) {
         if (this.conn && this.conn.open) {
-          this.conn.send(payload);
+          try { this.conn.send(payload); } catch (e) { console.warn('P2P send failed:', e); }
         }
         if (this.bc) {
           try { this.bc.postMessage(payload); } catch (e) {}
@@ -1202,28 +1317,16 @@
       },
 
       async syncMyPlayerState() {
-        if (AppState.mode === 'solo') {
-          onRoomStateUpdated();
-          return;
-        }
+        if (AppState.mode === 'solo') { onRoomStateUpdated(); return; }
         const role = AppState.myRole;
         const myData = AppState.players[role];
         if (this.transport === 'firestore' && this.user && AppState.roomCode) {
           try {
             const roomRef = doc(this.db, 'artifacts', this.appId, 'public', 'data', 'p2p_rooms', AppState.roomCode);
-            await updateDoc(roomRef, {
-              [role]: JSON.stringify(myData),
-              updatedAt: Date.now()
-            });
-          } catch (e) {}
+            await updateDoc(roomRef, { [role]: JSON.stringify(myData), updatedAt: Date.now() });
+          } catch (e) { console.warn('Player state Firestore sync failed:', e); }
         }
-        this.sendPeerMessage({
-          type: 'PLAYER_SYNC',
-          role,
-          player: myData,
-          totalStages: AppState.totalStages,
-          boTarget: AppState.boTarget
-        });
+        this.sendPeerMessage({ type: 'PLAYER_SYNC', role, player: myData, totalStages: AppState.totalStages, boTarget: AppState.boTarget });
       },
 
       async syncRoomRules() {
@@ -1231,62 +1334,42 @@
         if (this.transport === 'firestore' && this.user && AppState.roomCode) {
           try {
             const roomRef = doc(this.db, 'artifacts', this.appId, 'public', 'data', 'p2p_rooms', AppState.roomCode);
-            await updateDoc(roomRef, {
-              totalStages: AppState.totalStages,
-              boTarget: AppState.boTarget,
-              updatedAt: Date.now()
-            });
-          } catch (e) {}
+            await updateDoc(roomRef, { totalStages: AppState.totalStages, boTarget: AppState.boTarget, updatedAt: Date.now() });
+          } catch (e) { console.warn('Room rule Firestore sync failed:', e); }
         }
-        this.sendPeerMessage({
-          type: 'PLAYER_SYNC',
-          role: 'p1',
-          player: AppState.players.p1,
-          totalStages: AppState.totalStages,
-          boTarget: AppState.boTarget
-        });
+        this.sendPeerMessage({ type: 'PLAYER_SYNC', role: 'p1', player: AppState.players.p1, totalStages: AppState.totalStages, boTarget: AppState.boTarget });
       },
 
       async broadcastDuelSnapshot(snapshot) {
         if (AppState.mode === 'solo' || AppState.myRole !== 'p1') return;
         const now = performance.now();
-        if (now - this.lastDuelSyncTime < 90) return;
-        this.lastDuelSyncTime = now;
-
-        if (this.transport === 'firestore' && this.user && AppState.roomCode) {
+        const peerReady = !!(this.conn && this.conn.open);
+        if (peerReady) {
+          if (now - this.lastDuelSyncTime < 90) return;
+          this.lastDuelSyncTime = now;
+          this.sendPeerMessage({ type: 'DUEL_SNAPSHOT', snapshot });
+          return;
+        }
+        // P2P直結が使えない場合のFirestore同期は毎フレーム書き込まず、4回/秒に制限。
+        if (this.transport === 'firestore' && this.user && AppState.roomCode && now - this.lastFirestoreSyncTime >= 250) {
+          this.lastFirestoreSyncTime = now;
           try {
             const roomRef = doc(this.db, 'artifacts', this.appId, 'public', 'data', 'p2p_rooms', AppState.roomCode);
-            await updateDoc(roomRef, {
-              duelSnapshot: JSON.stringify(snapshot)
-            });
-          } catch (e) {}
+            await updateDoc(roomRef, { duelSnapshot: JSON.stringify(snapshot) });
+          } catch (e) { console.warn('Duel snapshot Firestore sync failed:', e); }
         }
-        this.sendPeerMessage({
-          type: 'DUEL_SNAPSHOT',
-          snapshot
-        });
+        this.sendPeerMessage({ type: 'DUEL_SNAPSHOT', snapshot });
       },
 
       disconnect() {
-        if (this.unsubRoom) {
-          this.unsubRoom();
-          this.unsubRoom = null;
-        }
-        if (this.bc) {
-          try { this.bc.close(); } catch (e) {}
-          this.bc = null;
-        }
-        if (this.conn) {
-          try { this.conn.close(); } catch (e) {}
-          this.conn = null;
-        }
-        if (this.peer) {
-          try { this.peer.destroy(); } catch (e) {}
-          this.peer = null;
-        }
+        if (this.unsubRoom) { this.unsubRoom(); this.unsubRoom = null; }
+        if (this.bc) { try { this.bc.close(); } catch (e) {} this.bc = null; }
+        if (this.conn) { try { this.conn.close(); } catch (e) {} this.conn = null; }
+        if (this.peer) { try { this.peer.destroy(); } catch (e) {} this.peer = null; }
+        this.lastDuelSyncTime = 0;
+        this.lastFirestoreSyncTime = 0;
       }
     };
-
     /* =========================================================================
      * 5. VIEW SWITCHING & LOBBY / PREP UI CONTROLLERS
      * ========================================================================= */
@@ -1346,6 +1429,7 @@
         await Network.createRoom(code, name);
         showToast(`部屋コード [${code}] を作成しました！`, 'success');
       } catch (e) {
+        updateConnBadge('offline', '部屋作成失敗');
         showToast('部屋作成エラー: ' + e.message, 'error');
       }
     };
@@ -2759,8 +2843,8 @@
 
       spawnWallPlant(owner, rootX, rootY, normalAngle) {
         if (!owner || !fighterHasUpgrade(owner, 'planting')) return;
-        // 植物は壁面の法線方向へ伸びる。見た目と攻撃線の長さをそろえる。
-        const length = 90;
+        // 植物は壁面の法線方向へ伸びる。従来の90から10倍の900へ拡大。
+        const length = 900;
         const endX = rootX + Math.cos(normalAngle) * length;
         const endY = rootY + Math.sin(normalAngle) * length;
         this.plantEffects.push({
